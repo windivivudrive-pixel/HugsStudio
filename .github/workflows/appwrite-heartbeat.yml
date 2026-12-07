@@ -1,0 +1,76 @@
+name: Appwrite heartbeat
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '23 3 * * *'
+
+permissions: {}
+
+concurrency:
+  group: appwrite-heartbeat
+  cancel-in-progress: false
+
+jobs:
+  heartbeat:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - name: Check the six-day cadence
+        id: cadence
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          python3 - <<'PY'
+          from datetime import date, datetime, timezone
+          import os
+          today = datetime.now(timezone.utc).date()
+          elapsed = (today - date(2026, 12, 7)).days
+          due = os.environ['EVENT_NAME'] == 'workflow_dispatch' or (elapsed >= 0 and elapsed % 6 == 0)
+          with open(os.environ['GITHUB_OUTPUT'], 'a', encoding='utf-8') as out:
+              print(f'due={str(due).lower()}', file=out)
+          if not due:
+              print('Not a heartbeat day; Appwrite was not contacted.')
+          PY
+      - name: Update the dedicated heartbeat row
+        if: steps.cadence.outputs.due == 'true'
+        env:
+          APPWRITE_HEARTBEAT_KEY: ${{ secrets.APPWRITE_HEARTBEAT_KEY }}
+        run: |
+          python3 - <<'PY'
+          from datetime import datetime, timezone
+          import json, os, time
+          from urllib.error import HTTPError, URLError
+          from urllib.request import HTTPRedirectHandler, Request, build_opener
+
+          class NoRedirect(HTTPRedirectHandler):
+              def redirect_request(self, *args, **kwargs):
+                  return None
+
+          key = os.environ.get('APPWRITE_HEARTBEAT_KEY')
+          if not key:
+              raise SystemExit('Missing GitHub Actions secret APPWRITE_HEARTBEAT_KEY.')
+          endpoint = 'https://sgp.cloud.appwrite.io/v1'
+          path = '/tablesdb/69ba2ae900156b378b6b/tables/6b167f5a00179a7e6dc4/rows/github-actions'
+          data = json.dumps({'data': {'checked_at': datetime.now(timezone.utc).isoformat()}}).encode()
+          request = Request(endpoint + path, data=data, method='PUT', headers={
+              'Content-Type': 'application/json',
+              'X-Appwrite-Project': '69ba0e6500224a197b74',
+              'X-Appwrite-Key': key,
+          })
+          opener = build_opener(NoRedirect())
+          for attempt in range(3):
+              try:
+                  with opener.open(request, timeout=20) as response:
+                      print(f'Heartbeat row written (HTTP {response.status}).')
+                  break
+              except HTTPError as error:
+                  status = error.code
+                  error.close()
+                  if status not in (429, 500, 502, 503, 504) or attempt == 2:
+                      raise SystemExit(f'Appwrite heartbeat failed (HTTP {status}).') from None
+              except (URLError, TimeoutError):
+                  if attempt == 2:
+                      raise SystemExit('Appwrite heartbeat failed: network error.') from None
+              time.sleep(5 * (attempt + 1))
+          PY
